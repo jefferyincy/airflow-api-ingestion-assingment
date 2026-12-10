@@ -70,14 +70,3 @@ pytest -q
 
 Five tests, all for `transform_posts` in `tests/test_transform.py`.
 
-## Limits
-
-- JSONPlaceholder data never changes, so each run loads the same 100 posts.
-- Full reload every run. No incremental loading.
-- Passwords are in `.env` in plain text.
-
-## Troubleshooting
-
-- UI not up yet? The webserver needs a minute. `docker compose logs airflow-webserver`.
-- DAG missing? `docker compose exec airflow-scheduler airflow dags list-import-errors`
-- `database "ingestion" does not exist`? Init SQL runs once. `docker compose down -v && docker compose up -d`
