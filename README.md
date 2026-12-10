@@ -1,428 +1,199 @@
-# Real-Time Data Ingestion from an API
+# Posts ingestion: JSONPlaceholder to PostgreSQL via Airflow
 
-An end-to-end ETL pipeline built for the Fipsar Python assignment:
+A small ETL pipeline. Every 15 minutes it fetches posts from
+[JSONPlaceholder](https://jsonplaceholder.typicode.com/posts), cleans them in
+Python, and upserts them into PostgreSQL. Airflow handles scheduling and
+retries. This was built for the Fipsar Python assignment.
 
 ```
-JSONPlaceholder API  ──►  Python (extract + transform)  ──►  PostgreSQL
-                                    ▲
-                                    │  scheduled, retried, monitored
-                              Apache Airflow
+JSONPlaceholder API → extract → transform → load → verify
+                                          │
+                                          └→ pipeline_runs (audit row per run)
 ```
-
-Every 15 minutes Airflow runs three tasks in order:
 
 ```
 extract_posts ──► load_posts ──► verify_load
 ```
 
----
+## Where things live
 
-## 1. What the assignment asked for, and where it lives
+| File | What it does |
+|---|---|
+| `ingestion/api.py` | GET request, timeout, retries on 429/5xx, JSON check |
+| `ingestion/transform.py` | Rename fields, strip whitespace, skip bad rows, dedupe by id |
+| `ingestion/database.py` | Connection, batched upsert, `tracked_run` audit helper |
+| `ingestion/pipeline.py` | One-shot extract→transform→load, no Airflow |
+| `ingestion/config.py` | Settings from environment variables / `.env` |
+| `ingestion/logging_setup.py` | Logging for standalone runs (no-op under Airflow) |
+| `dags/posts_ingestion_dag.py` | The Airflow DAG: three tasks, schedule, retries |
+| `sql/02_schema.sql` | `posts` and `pipeline_runs` tables |
+| `tests/test_transform.py` | Unit tests for `transform_posts` |
 
-| Assignment step | Requirement | Where it is implemented |
-|---|---|---|
-| 1. Consume the API | GET request with `requests` | `ingestion/api.py` |
-| 1. Parse the JSON | extract relevant fields | `ingestion/transform.py` |
-| 1. Log a portion of the data | prove retrieval worked | `ingestion/api.py` (`Sample record:`) |
-| 2. Design a schema | tables + keys + indexes | `sql/02_schema.sql` |
-| 2. Insert parsed data | batched upsert | `ingestion/database.py` |
-| 3. Create an Airflow DAG | DAG + tasks + dependencies | `dags/posts_ingestion_dag.py` |
-| 3. Retries | 2 retries, exponential backoff | `default_args` in the DAG |
-| Exception handling & monitoring | failure callback + audit table | `notify_failure()` + `pipeline_runs` |
+The DAG only decides when to run and what happens on failure. The work itself
+is plain Python in `ingestion/`, which means it can be run and tested without
+Airflow. `run_local.py` does exactly that; the DAG calls the same functions.
 
----
+Assignment requirements, mapped to files: API consumption in `api.py`, schema
+and insert in `sql/02_schema.sql` and `database.py`, DAG with 2 retries in
+`dags/posts_ingestion_dag.py`, failure callback plus audit table in the same
+two files.
 
-## 2. Project structure
+## Quick start
 
-```
-New folder/
-├── docker-compose.yml          Postgres + Airflow in one command
-├── Dockerfile                  Airflow image + our Python packages
-├── requirements.txt            runtime dependencies
-├── requirements-dev.txt        + pytest
-├── .env / .env.example         configuration (API url, DB credentials)
-├── run_local.py                run the pipeline once, no Airflow
-│
-├── sql/
-│   ├── 01_create_databases.sql creates the "ingestion" database
-│   └── 02_schema.sql           creates the posts + pipeline_runs tables
-│
-├── ingestion/                  <-- the reusable ETL code
-│   ├── config.py               reads settings from environment variables
-│   ├── logging_setup.py        one logging format for everything
-│   ├── api.py                  HTTP call, timeouts, retries, JSON parsing
-│   ├── transform.py            validate + normalise records (pure function)
-│   ├── database.py             connection, upsert, run tracking
-│   └── pipeline.py             extract -> transform -> load, standalone
-│
-├── dags/
-│   └── posts_ingestion_dag.py  the Airflow DAG (orchestration only)
-│
-└── tests/
-    └── test_transform.py       unit tests for the transformation logic
-```
-
-The key architectural decision: **the DAG contains almost no logic.**
-All the work sits in `ingestion/`, which is plain Python that can be run and
-tested without Airflow. The DAG only decides *when* things run and *what
-happens when they fail*. That separation is the single most important thing to
-say in the demo.
-
----
-
-## 3. Quick start
-
-Prerequisites: Docker Desktop running.
+Docker Desktop running, then:
 
 ```bash
-# 1. build the image and start everything
 docker compose up -d --build
-
-# 2. watch it come up (init runs once, then exits)
-docker compose ps
-
-# 3. open the Airflow UI
-#    http://localhost:8080     username: admin   password: admin
+docker compose ps   # wait for postgres and webserver to be healthy
 ```
 
-In the UI:
+Airflow UI: http://localhost:8080 (admin / admin). Toggle **posts_ingestion**
+on, then trigger it with the play button. The Graph view shows
+`extract_posts → load_posts → verify_load`.
 
-1. Find the DAG **posts_ingestion**.
-2. Toggle it **on** (top-left switch).
-3. Click **Trigger DAG** (play button) to run it immediately.
-4. Click the DAG name → **Graph** to see the three tasks turn green.
+Stop it with `docker compose down`, or `docker compose down -v` to also drop
+the database volume.
 
-Stop everything:
+### Seeing the data
+
+Adminer runs at http://localhost:8081. Log in as: system PostgreSQL, server
+`postgres`, username `airflow`, password `airflow`, database `ingestion`.
+(`postgres` is the Docker service name; from your laptop it would be
+`localhost`.)
+
+Or from a shell:
 
 ```bash
-docker compose down          # keep the data
-docker compose down -v       # also delete the database volume
+docker compose exec postgres psql -U airflow -d ingestion
+SELECT count(*) FROM posts;                 -- expect 100
+SELECT * FROM pipeline_runs ORDER BY run_id DESC LIMIT 5;
 ```
 
-### Viewing the data in a browser (Adminer)
+Run the DAG a second time. The count stays at 100, because the load is an
+upsert keyed on `post_id` (see below).
 
-The stack also ships a lightweight database viewer so you can show the output
-without typing SQL in a terminal:
-
-```
-http://localhost:8081
-```
-
-Log in with:
-
-| Field    | Value       |
-|----------|-------------|
-| System   | PostgreSQL  |
-| Server   | postgres    |
-| Username | airflow     |
-| Password | airflow     |
-| Database | ingestion   |
-
-Then click **posts → Select** to see all 100 rows, or **pipeline_runs** to see
-the success/failed history. There is also a **SQL command** tab for running
-`SELECT count(*) FROM posts;` live during the demo.
-
-`Server` is `postgres` (not `localhost`) because Adminer is talking to Postgres
-over the internal Docker network, where services are addressed by name.
-
-### Run it without Airflow (optional, for debugging)
+### Without Docker/Airflow
 
 ```bash
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements-dev.txt
+docker compose up -d postgres   # just the database
 python run_local.py
 ```
 
-This writes to the same database, as long as Postgres is up
-(`docker compose up -d postgres`).
+## How a run works
 
----
+**Extract** (`api.py`). One GET with a 15s timeout. `raise_for_status()` turns
+HTTP errors into exceptions, which is what lets the retry layers above it do
+their job. A `urllib3.Retry` adapter retries 429/500/502/503/504 three times
+with backoff (1s, 2s, 4s). The response must be a JSON list; the first record
+is logged as a sample so a run's output shows the API actually responded.
 
-## 4. How the pipeline works, step by step
+**Transform** (`transform.py`). `userId`→`user_id`, `id`→`post_id`, title and
+body stripped. A record missing a field (or with a non-numeric id) is logged
+and skipped rather than failing the batch. Duplicate ids collapse, last one
+wins — needed because Postgres rejects a single upsert that touches the same
+row twice. The function is pure (no I/O), which is why it is the part with
+unit tests.
 
-### Step 1 — Extract (`ingestion/api.py`)
+**Load** (`database.py`). All rows go in as one statement via
+`execute_values`, with an `ON CONFLICT (post_id) DO UPDATE` clause. Re-running
+inserts nothing new and updates the existing rows, so retries and repeat runs
+are safe. That is the property that makes task-level retries harmless:
+Airflow can re-run a task after a partial failure without creating duplicates.
 
-```python
-response = session.get(settings.api_url, timeout=settings.request_timeout)
-response.raise_for_status()
-payload = response.json()
-```
+**Verify** (in the DAG). Fails if `posts` ends up empty, or holds fewer rows
+than this run wrote.
 
-Three details that matter:
+### Scheduling and retries
 
-* **`timeout`** — without it, a dead API hangs the task forever.
-* **`raise_for_status()`** — a `503` would otherwise be parsed as if it were
-  data, producing an empty or garbage load. Turning HTTP errors into exceptions
-  is what makes retries possible.
-* **`urllib3.Retry`** on an `HTTPAdapter` — retries transient problems
-  (429, 500, 502, 503, 504) automatically with exponential backoff (1s, 2s, 4s).
-  This is *network-level* retrying; Airflow retries the *task-level* failure.
+The DAG runs on `*/15 * * * *` with `catchup=False` (no flooding of historical
+slots at startup) and `max_active_runs=1` (no overlapping writes). Tasks retry
+twice with exponential backoff starting at 1 minute, capped at 10.
 
-The API response looks like:
+Every run writes one `pipeline_runs` row: `running` at the start, then
+`success` or `failed` with row counts and the error message if there was one.
+Both the standalone pipeline and the DAG's load task use the same
+`tracked_run()` helper for this, so the bookkeeping cannot drift between them.
 
-```json
-[{"userId": 1, "id": 1, "title": "sunt aut facere...", "body": "quia et suscipit..."}]
-```
-
-### Step 2 — Transform (`ingestion/transform.py`)
-
-`transform_posts()` converts API field names into database column names:
-
-| API | Database | Note |
-|---|---|---|
-| `id` | `post_id` | primary key → enables idempotency |
-| `userId` | `user_id` | snake_case, per SQL convention |
-| `title` | `title` | whitespace stripped |
-| `body` | `body` | whitespace stripped |
-
-It is a **pure function** — same input always gives the same output, no network
-or database. That is why it can be unit tested with `pytest` in milliseconds.
-
-A malformed record is logged and skipped, not fatal. One bad row should not
-throw away 99 good ones.
-
-Duplicate ids are collapsed (last one wins) because PostgreSQL rejects an
-upsert that touches the same row twice in a single statement.
-
-### Step 3 — Load (`ingestion/database.py`)
-
-```sql
-INSERT INTO posts (post_id, user_id, title, body) VALUES (...), (...), ...
-ON CONFLICT (post_id) DO UPDATE
-   SET user_id    = EXCLUDED.user_id,
-       title      = EXCLUDED.title,
-       body       = EXCLUDED.body,
-       updated_at = now();
-```
-
-Two things to understand here:
-
-**Idempotency.** `ON CONFLICT (post_id) DO UPDATE` is an "upsert": insert the
-row, or if that `post_id` already exists, update it. So running the pipeline
-once or a hundred times leaves the table in exactly the same state. This is
-what makes a scheduled pipeline safe — if a task retries after a partial
-failure, it does not create duplicates.
-
-**Batching.** `execute_values()` sends all 100 rows as one statement instead of
-100 separate round trips. Same result, far less network overhead.
-
-### Step 4 — Orchestrate (`dags/posts_ingestion_dag.py`)
-
-```python
-extracted = extract_posts()      # returns list[dict] -> stored in XCom
-loaded    = load_posts(extracted)
-verify_load(loaded)
-```
-
-Airflow concepts used:
-
-| Concept | Meaning | Where |
-|---|---|---|
-| DAG | the workflow: tasks + their order + a schedule | `@dag(...)` |
-| Task | one unit of work | `@task` |
-| Dependency | "B runs after A" | `load_posts(extracted)` |
-| XCom | small data passed between tasks | the `rows` argument |
-| Retry | re-run a failed task | `"retries": 2` |
-| Schedule | cron expression | `"*/15 * * * *"` |
-| Executor | *how* tasks run | `LocalExecutor` |
-| Callback | code to run on failure | `notify_failure` |
-
-`catchup=False` means "do not backfill every 15-minute slot since the
-start_date". Without it, the first run would queue thousands of runs.
-`max_active_runs=1` prevents two runs from writing to the database
-simultaneously.
-
----
-
-## 5. Database schema
+## Schema
 
 ```sql
 CREATE TABLE posts (
-    post_id     INTEGER     PRIMARY KEY,
+    post_id     INTEGER     PRIMARY KEY,   -- the API's own id
     user_id     INTEGER     NOT NULL,
     title       TEXT        NOT NULL,
     body        TEXT        NOT NULL,
     fetched_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX idx_posts_user_id ON posts (user_id);
 ```
 
-Design choices to justify in the demo:
+`post_id` as primary key is what makes the upsert work. `fetched_at` is when a
+row first appeared, `updated_at` when it last changed; `now() - max(updated_at)`
+gives you data staleness in one query. `pipeline_runs` (in the same file) holds
+`dag_run_id`, start/finish times, status (`running`/`success`/`failed`, enforced
+by a CHECK constraint), `rows_fetched`, `rows_written`, and `error_message`.
 
-* `post_id` is the API's own id and is the **primary key** — this is what
-  guarantees no duplicates.
-* `user_id` is a separate column with an index, so "all posts by user 3" is
-  fast.
-* `fetched_at` vs `updated_at` — first seen vs last changed. Useful for
-  freshness monitoring (`now() - updated_at` tells you how stale the data is).
-* `TIMESTAMPTZ`, not `TIMESTAMP` — always store timezone-aware timestamps in a
-  data pipeline.
-
-Plus an audit table:
+Useful checks:
 
 ```sql
-CREATE TABLE pipeline_runs (
-    run_id        BIGSERIAL PRIMARY KEY,
-    dag_run_id    TEXT,
-    started_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    finished_at   TIMESTAMPTZ,
-    status        TEXT NOT NULL CHECK (status IN ('running','success','failed')),
-    rows_fetched  INTEGER NOT NULL DEFAULT 0,
-    rows_written  INTEGER NOT NULL DEFAULT 0,
-    error_message TEXT
-);
-```
-
-Every execution inserts a `running` row and updates it to `success` or
-`failed`. That means you can answer operational questions with SQL alone:
-
-```sql
--- last 5 runs
+SELECT count(*) FROM posts;
 SELECT run_id, status, rows_fetched, rows_written, error_message
 FROM pipeline_runs ORDER BY run_id DESC LIMIT 5;
-
--- did anything fail today?
 SELECT count(*) FROM pipeline_runs
 WHERE status = 'failed' AND started_at > now() - interval '1 day';
-
--- is the data fresh?
-SELECT max(updated_at), now() - max(updated_at) AS staleness FROM posts;
 ```
 
----
+## Failures
 
-## 6. Verifying it works
+Handling is layered, because the failures are different in kind:
 
-Open a shell inside the database container:
+1. Transient HTTP problems (429, 5xx, slow API) are retried inside `api.py`.
+2. Anything else fails the task, and Airflow retries it twice with backoff.
+   Safe to retry because the load is idempotent.
+3. After retries are exhausted, `notify_failure` posts to
+   `SLACK_WEBHOOK_URL` if it is set, otherwise writes an `[ALERT]` line to the
+   task log. The run is also recorded as `failed` in `pipeline_runs`.
 
-```bash
-docker compose exec postgres psql -U airflow -d ingestion
-```
+To see it happen: `docker compose stop postgres`, trigger the DAG, watch the
+retries and the alert, then `docker compose start postgres`.
 
-Then:
-
-```sql
-\dt                                -- show tables
-SELECT count(*) FROM posts;        -- should be 100
-SELECT * FROM posts LIMIT 3;
-SELECT * FROM pipeline_runs ORDER BY run_id DESC LIMIT 5;
-```
-
-Expected: 100 rows, and one `success` row in `pipeline_runs` per pipeline run.
-Run the DAG again — the row count **stays 100**. That is idempotency, and it is
-the single most convincing thing to demonstrate.
-
----
-
-## 7. Exception handling and monitoring
-
-Three layers, because each catches a different class of problem:
-
-1. **HTTP level** (`api.py`) — timeouts and automatic retries for 429/5xx.
-   Recovers from transient network blips without bothering anyone.
-2. **Task level** (DAG `default_args`) — `retries: 2` with exponential backoff.
-   Airflow re-runs the whole task, which is safe precisely because the load is
-   idempotent.
-3. **Human level** (`notify_failure`) — once retries are exhausted,
-   `on_failure_callback` fires. It posts to `SLACK_WEBHOOK_URL` if set,
-   otherwise logs `[ALERT]` into the task log.
-
-Additionally, audit rows in `pipeline_runs` keep a permanent record, including
-the exact error message, so failures are debuggable after the fact.
-
-To test the failure path deliberately, set a bad configuration:
-
-```bash
-# stop the database, then trigger the DAG
-docker compose stop postgres
-```
-
-The tasks will retry, then fail, then the alert callback runs. Restart with
-`docker compose start postgres`.
-
----
-
-## 8. Troubleshooting
-
-| Symptom | Cause | Fix |
-|---|---|---|
-| UI not loading on :8080 | webserver still starting (~60s) | `docker compose logs -f airflow-webserver` |
-| DAG missing from the list | import error in the DAG file | `docker compose exec airflow-scheduler airflow dags list-import-errors` |
-| `connection refused` to Postgres | DB not healthy yet | `docker compose ps` until `healthy` |
-| `database "ingestion" does not exist` | init scripts run only on first start | `docker compose down -v && docker compose up -d` |
-| `ModuleNotFoundError: ingestion` | `PYTHONPATH` not set | check `PYTHONPATH: /opt/project` in compose |
-| Tables missing after a config change | the volume kept the old init | `docker compose down -v` then start again |
-
-Useful commands:
-
-```bash
-docker compose logs -f airflow-scheduler     # scheduler activity
-docker compose exec airflow-scheduler airflow dags list
-docker compose exec airflow-scheduler airflow tasks list posts_ingestion
-docker compose down -v                       # full reset
-```
-
----
-
-## 9. Running the tests
+## Tests
 
 ```bash
 pip install -r requirements-dev.txt
 pytest -q
 ```
 
-Five tests cover the transform step: field mapping, whitespace, missing fields,
-non-dict records, non-numeric ids, duplicates, and empty input.
+Five tests, all on `transform_posts`: field mapping and stripping, missing
+fields, non-dict records, non-numeric ids, duplicate handling, empty input.
+That's the logic most likely to break if the API changes shape. The API client
+and database code are covered only by running the pipeline; that is a known
+gap, not a deliberate choice.
 
----
+## Troubleshooting
 
-## 10. Demo script
+| Symptom | Fix |
+|---|---|
+| UI not loading on :8080 | Webserver takes ~60s to start; check `docker compose logs airflow-webserver` |
+| DAG missing | `docker compose exec airflow-scheduler airflow dags list-import-errors` |
+| `connection refused` to Postgres | Wait until `docker compose ps` shows `healthy` |
+| `database "ingestion" does not exist` | Init SQL only runs on first start: `docker compose down -v && docker compose up -d` |
+| `ModuleNotFoundError: ingestion` | `PYTHONPATH` should be `/opt/project` (set in `docker-compose.yml`) |
+| Tables missing after a schema change | Same fix: the volume kept the old init, so `docker compose down -v` |
 
-A short structure for the "what, how, why" session:
+## Known limits
 
-1. **What** — "A scheduled ETL pipeline: it pulls posts from a public REST API,
-   cleans them in Python, and upserts them into PostgreSQL. Airflow runs it
-   every 15 minutes with retries and failure alerting."
-2. **How** — walk the task graph left to right, then show the code for
-   `fetch_posts` → `transform_posts` → `upsert_posts`. Show the SQL schema, then
-   `SELECT count(*) FROM posts` before and after a second run to prove no
-   duplicates.
-3. **Why these choices**
-   * API module separate from DAG → testable without Airflow.
-   * Upsert instead of insert → safe retries, safe re-runs.
-   * Primary key from the source id → idempotency.
-   * Batched insert → one round trip instead of 100.
-   * Timeouts + two retry layers → transient failures self-heal.
-   * `pipeline_runs` audit table → we can answer "did it run, and did it work?"
-   * Config from environment variables → same code runs locally and in Docker.
-
-Likely questions:
-
-* *Why not SQLite?* — The assignment specifies Postgres/MySQL; Postgres also
-  gives real upsert semantics and concurrent access.
-* *What happens if the API is down?* — Retries at HTTP level, then task level,
-  then an alert; the audit row records the failure.
-* *What if two runs overlap?* — `max_active_runs=1` prevents it.
-* *Why XCom instead of passing a file?* — Simplicity for 100 small records. In
-  production with large payloads you would stage to S3/a file and pass the path.
-
----
-
-## 11. What I would improve next
-
-Honest limitations, which are good to mention rather than hide:
-
-* **"Real-time" is simulated.** JSONPlaceholder is static, so re-runs produce
-  identical data. Pointing `API_URL` at a live feed (weather, crypto, IoT) would
-  make it genuinely real-time.
-* **Full-refresh every run.** We load all 100 posts each time. A production job
-  would use incremental loading (watermark column, or `since` parameters).
-* **XCom holds the whole payload.** Fine at 100 rows; use object storage at
-  scale.
-* **Plain-text credentials in `.env`.** A real deployment uses a secrets
-  manager or Airflow Connections.
-* **No dbt / data quality framework.** `verify_load` is a minimal check; dbt
-  tests or Great Expectations would formalise it.
-* **Single-node Airflow.** `LocalExecutor` is right for a laptop;
-  `KubernetesExecutor` or Celery is right for production.
+- JSONPlaceholder never changes, so every run loads identical data. The
+  schedule and idempotency machinery are real, the "streaming" data is not.
+  Point `API_URL` at a live feed to change that.
+- Each run reloads all 100 posts. No incremental/watermark loading.
+- The rows pass between tasks via XCom. Fine at this size; at scale, stage to
+  object storage and pass a path instead.
+- Credentials sit in `.env` in plaintext. A real deployment would use Airflow
+  connections or a secrets manager.
+- `LocalExecutor` on one machine. Production would want Celery or Kubernetes
+  executors, and a proper data-quality check in place of `verify_load`.
