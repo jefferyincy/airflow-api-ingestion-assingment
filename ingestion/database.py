@@ -7,8 +7,8 @@ ON CONFLICT DO UPDATE, so re-running the pipeline never duplicates data.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Iterator
 
 import psycopg2
 from psycopg2.extras import execute_values
@@ -43,7 +43,7 @@ def connect(settings: Settings) -> Iterator[psycopg2.extensions.connection]:
         connection.close()
 
 
-def upsert_posts(connection, rows: list[dict]) -> int:
+def upsert_posts(connection: psycopg2.extensions.connection, rows: list[dict]) -> int:
     """Insert or update every row in a single batch. Returns rows affected."""
     if not rows:
         logger.warning("No rows to write")
@@ -62,7 +62,9 @@ def upsert_posts(connection, rows: list[dict]) -> int:
     return affected
 
 
-def start_run(connection, dag_run_id: str | None = None) -> int:
+def start_run(
+    connection: psycopg2.extensions.connection, dag_run_id: str | None = None
+) -> int:
     with connection.cursor() as cursor:
         cursor.execute(
             """
@@ -79,7 +81,7 @@ def start_run(connection, dag_run_id: str | None = None) -> int:
 
 
 def finish_run(
-    connection,
+    connection: psycopg2.extensions.connection,
     run_id: int,
     status: str,
     rows_fetched: int = 0,
@@ -103,7 +105,28 @@ def finish_run(
     logger.info("Finished pipeline_run %s with status=%s", run_id, status)
 
 
-def count_posts(connection) -> int:
+@contextmanager
+def tracked_run(
+    connection: psycopg2.extensions.connection, dag_run_id: str | None = None
+) -> Iterator[dict[str, int]]:
+    """Record one pipeline_runs row for the work done in this block.
+
+    Callers update the yielded counts as work progresses. On exception the
+    connection is rolled back, the run is recorded as failed, and the
+    exception re-raised so the caller (e.g. Airflow) can retry.
+    """
+    run_id = start_run(connection, dag_run_id=dag_run_id)
+    counts: dict[str, int] = {"rows_fetched": 0, "rows_written": 0}
+    try:
+        yield counts
+    except Exception as exc:
+        connection.rollback()
+        finish_run(connection, run_id, status="failed", error=str(exc), **counts)
+        raise
+    finish_run(connection, run_id, status="success", **counts)
+
+
+def count_posts(connection: psycopg2.extensions.connection) -> int:
     with connection.cursor() as cursor:
         cursor.execute("SELECT count(*) FROM posts")
         total = cursor.fetchone()[0]

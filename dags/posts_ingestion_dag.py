@@ -17,7 +17,7 @@ from airflow.decorators import dag, task
 
 from ingestion.api import fetch_posts
 from ingestion.config import load_settings
-from ingestion.database import connect, count_posts, finish_run, start_run, upsert_posts
+from ingestion.database import connect, count_posts, tracked_run, upsert_posts
 from ingestion.transform import transform_posts
 
 logger = logging.getLogger(__name__)
@@ -52,7 +52,6 @@ default_args = {
     "retry_delay": timedelta(minutes=1),
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(minutes=10),
-    "email_on_failure": False,
     "on_failure_callback": notify_failure,
 }
 
@@ -77,33 +76,18 @@ def posts_ingestion():
         return rows
 
     @task
-    def load_posts(rows: list[dict]) -> int:
+    def load_posts(rows: list[dict], **context) -> int:
         settings = load_settings()
+        dag_run = context.get("dag_run")
+        dag_run_id = dag_run.run_id if dag_run else None
 
-        with connect(settings) as connection:
-            run_id = start_run(connection)
-            try:
-                written = upsert_posts(connection, rows)
-            except Exception as exc:
-                connection.rollback()
-                finish_run(
-                    connection,
-                    run_id,
-                    status="failed",
-                    rows_fetched=len(rows),
-                    error=str(exc),
-                )
-                raise
+        with connect(settings) as connection, tracked_run(
+            connection, dag_run_id=dag_run_id
+        ) as counts:
+            counts["rows_fetched"] = len(rows)
+            counts["rows_written"] = upsert_posts(connection, rows)
 
-            finish_run(
-                connection,
-                run_id,
-                status="success",
-                rows_fetched=len(rows),
-                rows_written=written,
-            )
-
-        return written
+        return counts["rows_written"]
 
     @task
     def verify_load(written: int) -> int:
@@ -112,8 +96,10 @@ def posts_ingestion():
 
         logger.info("Wrote %d rows this run; %d rows in table now", written, total)
 
-        if total == 0:
-            raise ValueError("posts table is empty after the load step")
+        if total == 0 or total < written:
+            raise ValueError(
+                f"posts has {total} row(s) after writing {written} this run"
+            )
 
         return total
 

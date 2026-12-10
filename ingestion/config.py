@@ -38,14 +38,18 @@ class Settings:
         }
 
 
+def _env_int(name: str, default: int) -> int:
+    return int(os.getenv(name, str(default)))
+
+
 def load_settings() -> Settings:
     return Settings(
         api_url=os.getenv("API_URL", "https://jsonplaceholder.typicode.com/posts"),
         db_host=os.getenv("DB_HOST", "localhost"),
-        db_port=int(os.getenv("DB_PORT", "5432")),
+        db_port=_env_int("DB_PORT", 5432),
         db_name=os.getenv("DB_NAME", "ingestion"),
         db_user=os.getenv("DB_USER", "airflow"),
         db_password=os.getenv("DB_PASSWORD", "airflow"),
-        request_timeout=int(os.getenv("REQUEST_TIMEOUT", "15")),
-        max_retries=int(os.getenv("MAX_RETRIES", "3")),
+        request_timeout=_env_int("REQUEST_TIMEOUT", 15),
+        max_retries=_env_int("MAX_RETRIES", 3),
     )

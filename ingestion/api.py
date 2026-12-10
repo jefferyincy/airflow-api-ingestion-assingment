@@ -34,14 +34,10 @@ def _build_session(max_retries: int) -> requests.Session:
 def fetch_posts(settings: Settings) -> list[dict]:
     """Return the decoded JSON list from the posts endpoint."""
     logger.info("Fetching %s", settings.api_url)
-    session = _build_session(settings.max_retries)
-
-    try:
+    with _build_session(settings.max_retries) as session:
         response = session.get(settings.api_url, timeout=settings.request_timeout)
         response.raise_for_status()
         payload = response.json()
-    finally:
-        session.close()
 
     if not isinstance(payload, list):
         raise ValueError(
