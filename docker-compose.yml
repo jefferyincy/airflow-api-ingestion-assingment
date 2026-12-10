@@ -1,0 +1,111 @@
+# Local stack: Postgres + Airflow + Adminer.
+# Airflow UI http://localhost:8080 (admin/admin), DB viewer http://localhost:8081
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: fipsar-airflow:2.10.5
+  env_file:
+    - .env
+  environment:
+    # --- Airflow core settings -------------------------------------------
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_FOLDER: /opt/project/dags
+    AIRFLOW__CORE__FERNET_KEY: "Ar8ci28L5uBNN-XQe1exHu_1lT0sHesVcXqVUKhRR2k="
+    AIRFLOW__WEBSERVER__SECRET_KEY: "dev-only-secret-change-me"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+    # Our code lives at /opt/project, so make it importable from DAGs.
+    PYTHONPATH: /opt/project
+    # --- Application settings --------------------------------------------
+    # Inside the Docker network Postgres is reachable by its service name.
+    DB_HOST: postgres
+  volumes:
+    # Whole project is mounted read-write so DAG edits hot-reload.
+    - ./:/opt/project
+    - airflow-logs:/opt/airflow/logs
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ingestion-postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    ports:
+      # Exposed so you can inspect data with DBeaver / psql / pgAdmin.
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Every *.sql here runs automatically on FIRST start only.
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # Browser-based database viewer (Adminer). Tiny, needs no installation.
+  # Open http://localhost:8081 and log in with the values below.
+  adminer:
+    image: adminer:4.8.1
+    container_name: ingestion-adminer
+    environment:
+      # Pre-fills the "Server" field with the compose service name.
+      ADMINER_DEFAULT_SERVER: postgres
+    ports:
+      - "8081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: ingestion-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -e
+        airflow db migrate
+        airflow users create \
+          --username admin \
+          --password admin \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@example.com || true
+        echo "Airflow initialisation complete."
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: ingestion-airflow-webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: ingestion-airflow-scheduler
+    command: scheduler
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  airflow-logs:
